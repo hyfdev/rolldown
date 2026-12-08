@@ -5,6 +5,7 @@ on:
     branches:
       - ci/12188-win-bun-a-main
       - ci/12188-win-bun-b-napi-3161
+      - ci/12188-win-bun-c-deferred
   workflow_dispatch:
 
 permissions:
