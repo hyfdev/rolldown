@@ -6,6 +6,8 @@ source: crates/rolldown_testing/src/integration_test.rs
 ## a.js
 
 ```js
+import { t as VALUE } from "./constants.js";
+
 // a.js
 const a = (x) => x && "some-long-string";
 const fromNamespace = (x) => x && "some-long-string";
@@ -16,16 +18,23 @@ export { a, fromNamespace };
 ## b.js
 
 ```js
+import { t as VALUE } from "./constants.js";
 import { t as EFFECT_VALUE } from "./effectful-constant.js";
-
-// constants.js
-const VALUE = "some-long-string";
 
 // b.js
 const b = (x) => x ? x && "some-long-string" : VALUE;
 const liveEffectValue = () => EFFECT_VALUE;
 
 export { b, liveEffectValue };
+```
+
+## constants.js
+
+```js
+// constants.js
+const VALUE = "some-long-string";
+
+export { VALUE as t };
 ```
 
 ## effect-entry.js
@@ -56,6 +65,8 @@ export { EFFECT_VALUE as t };
 ### a.js
 
 ```js
+import { VALUE } from "./constants.js";
+
 // a.js
 const a = (x) => x && "some-long-string";
 const fromNamespace = (x) => x && "some-long-string";
@@ -113,17 +124,29 @@ export { EFFECT_VALUE };
 ### a.js
 
 ```js
-const e=e=>e&&`some-long-string`,t=e=>e&&`some-long-string`;export{e as a,t as fromNamespace};
+import"./constants.js";const e=e=>e&&`some-long-string`,t=e=>e&&`some-long-string`;export{e as a,t as fromNamespace};
 ```
 
 ### b.js
 
 ```js
-globalThis.effectfulConstantLoaded=!0;const e=e=>e?e&&`some-long-string`:`some-long-string`,t=()=>`another-long-string`;export{e as b,t as liveEffectValue};
+import{t as e}from"./constants.js";import{t}from"./effectful-constant.js";const n=t=>t?t&&`some-long-string`:e,r=()=>t;export{n as b,r as liveEffectValue};
+```
+
+### constants.js
+
+```js
+const e=`some-long-string`;export{e as t};
 ```
 
 ### effect-entry.js
 
 ```js
-const e=e=>e&&`another-long-string`;export{e as readWithEffect};
+import"./effectful-constant.js";const e=e=>e&&`another-long-string`;export{e as readWithEffect};
+```
+
+### effectful-constant.js
+
+```js
+globalThis.effectfulConstantLoaded=!0;const e=`another-long-string`;export{e as t};
 ```

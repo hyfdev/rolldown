@@ -17,7 +17,7 @@ use crate::ast_scanner::const_eval::{ConstEvalCtx, contains_object_literal};
 use super::LinkStage;
 
 impl LinkStage<'_> {
-  /// Remove dependencies that finalization will discard or inline, even without minification.
+  /// Prune unreachable references and record inlined reads that keep side effects.
   /// See internal-docs/constant-branches/implementation.md.
   #[tracing::instrument(level = "debug", skip_all)]
   pub(super) fn prune_constant_branches(&mut self) {
@@ -25,10 +25,9 @@ impl LinkStage<'_> {
       return;
     }
     let smart_inline = self.options.optimization.is_inline_const_smart_mode();
-    let multi_pass_inline = self.options.optimization.inline_const_pass() > 1;
-    let mut contextual_constants: FxHashMap<SymbolRef, InlinedReadKind> = FxHashMap::default();
+    let mut effectful_constants = FxHashSet::default();
     if smart_inline {
-      let mut owner_is_pure: FxHashMap<ModuleIdx, bool> = FxHashMap::default();
+      let mut owner_has_side_effects: FxHashMap<ModuleIdx, bool> = FxHashMap::default();
       for (&symbol, constant) in &self.global_constant_symbol_map {
         if constant.safe_to_inline
           || constant.commonjs_export
@@ -36,18 +35,16 @@ impl LinkStage<'_> {
         {
           continue;
         }
-        let is_pure = *owner_is_pure.entry(symbol.owner).or_insert_with(|| {
-          !self.module_table[symbol.owner].side_effects().has_side_effects()
-            && !self.metas[symbol.owner].has_side_effectful_dependency(&self.module_table.modules)
+        let has_side_effects = *owner_has_side_effects.entry(symbol.owner).or_insert_with(|| {
+          self.module_table[symbol.owner].side_effects().has_side_effects()
+            || self.metas[symbol.owner].has_side_effectful_dependency(&self.module_table.modules)
         });
-        if is_pure && (!multi_pass_inline || self.is_direct_literal_constant(symbol)) {
-          contextual_constants.insert(symbol, InlinedReadKind::Pure);
-        } else if !is_pure && self.is_direct_literal_constant(symbol) {
-          contextual_constants.insert(symbol, InlinedReadKind::Effectful);
+        if has_side_effects && self.is_direct_literal_constant(symbol) {
+          effectful_constants.insert(symbol);
         }
       }
     }
-    let track_contextual_reads = !contextual_constants.is_empty();
+    let track_effectful_reads = !effectful_constants.is_empty();
     self
       .stmt_infos
       .par_iter_mut()
@@ -79,11 +76,9 @@ impl LinkStage<'_> {
             constant_map: &constants,
             overrode_get_constant_value_from_reference_id: Some(&get_constant),
           };
-          let classify_inlined_read = |symbol: SymbolRef| -> Option<InlinedReadKind> {
+          let is_inlined_effectful_read = |symbol: SymbolRef| {
             let canonical_ref = self.symbols.canonical_ref_for(symbol);
-            (canonical_ref.owner != module_idx)
-              .then(|| contextual_constants.get(&canonical_ref).copied())
-              .flatten()
+            canonical_ref.owner != module_idx && effectful_constants.contains(&canonical_ref)
           };
           let resolved_members = &meta.resolved_member_expr_refs;
           for (stmt, (stmt_idx, info)) in
@@ -94,7 +89,7 @@ impl LinkStage<'_> {
             if !info.import_records.is_empty()
               || !info.referenced_symbols.iter().any(|reference| {
                 let symbol = match reference {
-                  SymbolOrMemberExprRef::MemberExpr(member) if track_contextual_reads => {
+                  SymbolOrMemberExprRef::MemberExpr(member) if track_effectful_reads => {
                     member.represent_symbol_ref(resolved_members).unwrap_or(member.object_ref)
                   }
                   _ => *reference.symbol_ref(),
@@ -110,15 +105,14 @@ impl LinkStage<'_> {
               branches: &mut meta.constant_branches,
               module_idx,
               resolved_members,
-              classify_inlined_read: track_contextual_reads
-                .then_some(&classify_inlined_read as &dyn Fn(SymbolRef) -> Option<InlinedReadKind>),
+              is_inlined_effectful_read: track_effectful_reads
+                .then_some(&is_inlined_effectful_read as &dyn Fn(SymbolRef) -> bool),
               live_symbols: FxHashSet::default(),
               live_references: FxHashSet::default(),
               dead_symbols: FxHashSet::default(),
               dead_references: FxHashSet::default(),
               inlined_symbols: FxHashSet::default(),
               inlined_references: FxHashSet::default(),
-              dropped_inlined_members: FxHashSet::default(),
               kept_inlined_members: FxHashSet::default(),
               in_dead_branch: false,
               in_smart_inline_context: false,
@@ -134,10 +128,6 @@ impl LinkStage<'_> {
                     return true;
                   }
                   if visitor.inlined_symbols.contains(&symbol.symbol) {
-                    let canonical_ref = self.symbols.canonical_ref_for(*symbol);
-                    if contextual_constants.get(&canonical_ref) == Some(&InlinedReadKind::Pure) {
-                      return false;
-                    }
                     inlined_reads
                       .get_or_insert_with(Default::default)
                       .symbols
@@ -148,9 +138,6 @@ impl LinkStage<'_> {
                 }
                 SymbolOrMemberExprRef::MemberExpr(member) => {
                   if !member.is_write {
-                    if visitor.dropped_inlined_members.contains(&member.node_id) {
-                      return false;
-                    }
                     if visitor.kept_inlined_members.contains(&member.node_id) {
                       inlined_reads
                         .get_or_insert_with(Default::default)
@@ -164,10 +151,6 @@ impl LinkStage<'_> {
                           && !visitor.live_references.contains(&id)
                       })
                     {
-                      let canonical_ref = self.symbols.canonical_ref_for(member.object_ref);
-                      if contextual_constants.get(&canonical_ref) == Some(&InlinedReadKind::Pure) {
-                        return false;
-                      }
                       inlined_reads
                         .get_or_insert_with(Default::default)
                         .members
@@ -201,25 +184,18 @@ impl LinkStage<'_> {
   }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InlinedReadKind {
-  Pure,
-  Effectful,
-}
-
 struct BranchVisitor<'a, 'b, 'ast> {
   eval_ctx: &'a ConstEvalCtx<'a, 'ast>,
   branches: &'b mut FxHashMap<NodeId, bool>,
   module_idx: ModuleIdx,
   resolved_members: &'a MemberExprRefResolutionMap,
-  classify_inlined_read: Option<&'a dyn Fn(SymbolRef) -> Option<InlinedReadKind>>,
+  is_inlined_effectful_read: Option<&'a dyn Fn(SymbolRef) -> bool>,
   live_symbols: FxHashSet<oxc::semantic::SymbolId>,
   live_references: FxHashSet<ReferenceId>,
   dead_symbols: FxHashSet<oxc::semantic::SymbolId>,
   dead_references: FxHashSet<ReferenceId>,
   inlined_symbols: FxHashSet<oxc::semantic::SymbolId>,
   inlined_references: FxHashSet<ReferenceId>,
-  dropped_inlined_members: FxHashSet<NodeId>,
   kept_inlined_members: FxHashSet<NodeId>,
   in_dead_branch: bool,
   in_smart_inline_context: bool,
@@ -239,12 +215,12 @@ impl<'ast> VisitJs<'ast> for BranchVisitor<'_, '_, 'ast> {
     // Match the scope-hoisting finalizer's smart inlining contexts before symbol inclusion.
     if self.in_smart_inline_context
       && !self.in_dead_branch
-      && let Some(classify) = self.classify_inlined_read
+      && let Some(is_inlined_effectful_read) = self.is_inlined_effectful_read
     {
       if let ast::Expression::Identifier(identifier) = it
         && let Some(id) = identifier.reference_id.get()
         && let Some(symbol) = self.eval_ctx.scope.get_reference(id).symbol_id()
-        && classify((self.module_idx, symbol).into()).is_some()
+        && is_inlined_effectful_read((self.module_idx, symbol).into())
       {
         self.inlined_symbols.insert(symbol);
         self.inlined_references.insert(id);
@@ -255,21 +231,10 @@ impl<'ast> VisitJs<'ast> for BranchVisitor<'_, '_, 'ast> {
         && let Some(resolution) = self.resolved_members.get(&member.node_id())
         && resolution.target_commonjs_exported_symbol.is_none()
         && let Some(symbol) = resolution.resolved
-        && let Some(kind) = classify(symbol)
+        && is_inlined_effectful_read(symbol)
       {
-        if kind == InlinedReadKind::Pure {
-          if resolution
-            .depended_refs
-            .iter()
-            .all(|dep| [self.module_idx, symbol.owner].contains(&dep.owner))
-          {
-            self.dropped_inlined_members.insert(member.node_id());
-            self.changed = true;
-          }
-        } else {
-          self.kept_inlined_members.insert(member.node_id());
-          self.changed = true;
-        }
+        self.kept_inlined_members.insert(member.node_id());
+        self.changed = true;
       }
     }
     walk_js::walk_expression(self, it);
