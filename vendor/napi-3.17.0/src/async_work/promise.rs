@@ -32,10 +32,11 @@
 //! as a stub that aborts the process, and `process.versions.bun` is writable, so no Bun ever
 //! has `uv_default_loop()` called. On other Unix hosts it is called only when the host is
 //! Node-based (it exports `node::Buffer::Data`). A faked `process.versions` can only move an env
-//! to the other mode: more CPU, or the 16 B deferred leak of the code before #3689. It never
-//! crashes the process or settles a promise wrongly. Windows is unchanged: Node, Electron and
-//! Bun all have a real libuv there, Deno does not export `uv_default_loop`, and Bun takes the
-//! thenable path because its main thread does not run the default loop there.
+//! to another mode: more CPU, or the 16 B deferred leak of the code before #3689. It never
+//! crashes the process, and settles promises wrongly only on a Bun 1.3.6 to 1.3.13 whose
+//! `versions.bun` is deleted (see [`SettleMode::ThenableWithoutWrapper`]). Windows is unchanged:
+//! Node, Electron and Bun all have a real libuv there, Deno does not export `uv_default_loop`,
+//! and Bun takes the thenable path because its main thread does not run the default loop there.
 //!
 //! In deferred mode a settling call behaves as before #3689: one that fails after Node freed the
 //! deferred gives `Err(generic_failure)` or `Ok(false)` from [`conclude`] and the promise stays
@@ -73,10 +74,11 @@
 //! one per terminated worker, since every later `napi_create_promise` on that env is refused).
 //! That path keeps that window. It is taken when the env has no registration record to keep the
 //! wrapper in, when compiling or calling the wrapper fails (for this task only; the next task
-//! tries again), and for good when the host blocks code generation (compiling threw an
-//! `EvalError`). Node, Electron, Bun and Deno compile the wrapper with the engine's own script
-//! compiler, which `--disallow-code-generation-from-strings` and a Content Security Policy
-//! without `'unsafe-eval'` do not block.
+//! tries again), for good when the host blocks code generation (compiling threw an
+//! `EvalError`), and for every promise of an env in [`SettleMode::ThenableWithoutWrapper`]
+//! (Bun's thenable envs). Node, Electron, Bun and Deno compile the wrapper with the engine's own
+//! script compiler, which `--disallow-code-generation-from-strings` and a Content Security
+//! Policy without `'unsafe-eval'` do not block.
 //!
 //! In thenable mode, nothing here reads a property user code can reach, and nothing calls user
 //! code to build or settle the promise on Node: the promise is an `async` function's (made from
@@ -120,14 +122,14 @@
 //!
 //! A `JsDeferred` settles from any thread, through a threadsafe function that env teardown can
 //! cut off, so nothing is sure to come back to its state. In thenable mode its promise is made
-//! by the same wrapper, and its state is a [`DetachedPromise`]: a slot that is not owned, so the
+//! as a task's is, and its state is a [`DetachedPromise`]: a slot that is not owned, so the
 //! env-teardown sweep ([`release_env_promise_states`], run from the env's registration cleanup
 //! hook) frees it, settled or not, with its resolving functions and the `deferred_trace` error
 //! reference. On Node that hook runs before the threadsafe functions' close callbacks hand
 //! their leftover settles to the callback with a null env, so those touch nothing. Only plain
 //! numbers travel off the thread. The same differences as above apply, and the env's first
 //! `JsDeferred` may pick its settle mode and compile the wrapper. A `JsDeferred` made in
-//! deferred mode, or without the wrapper, keeps its `napi_deferred` as before (16 B leaked if
+//! deferred mode, or as a fallback, keeps its `napi_deferred` as before (16 B leaked if
 //! its env is torn down before it settles). If every clone is dropped unsettled first, the
 //! promise is either rejected (a task's promise, or a deferred dropped on another thread), or
 //! cleaned up on its JavaScript thread: `release_deferred_pending` frees the deferred, and the
@@ -200,9 +202,9 @@ pub fn async_task_promise_wrapper_fallbacks() -> usize {
 }
 
 /// How many `JsDeferred` promises (`#[napi] async fn`, `Env::spawn_future`,
-/// `Env::create_deferred`) have been made by the promise wrapper in this process, so without a
-/// `napi_deferred`. Each one has a promise state, counted by [`async_task_promise_states_freed`]
-/// once it is freed.
+/// `Env::create_deferred`) have been made in thenable mode in this process, so without a
+/// `napi_deferred` left to settle. Each one has a promise state, counted by
+/// [`async_task_promise_states_freed`] once it is freed.
 ///
 /// Introspection hook for napi-rs' own tests. No stability guarantee.
 #[doc(hidden)]
@@ -1068,6 +1070,8 @@ pub(super) fn create(env: sys::napi_env) -> Result<(sys::napi_value, PromiseSett
         return Ok((promise, PromiseSettler::Thenable(settler)));
       }
     }
+  }
+  if mode != SettleMode::Deferred {
     WRAPPER_FALLBACKS.fetch_add(1, Ordering::Relaxed);
   }
   let mut promise = ptr::null_mut();
@@ -1085,8 +1089,8 @@ pub(super) fn create(env: sys::napi_env) -> Result<(sys::napi_value, PromiseSett
         refused: false,
       }),
     )),
-    SettleMode::Thenable => {
-      create_thenable_settler(env, deferred, cache.and_then(|cache| cache.then))
+    SettleMode::Thenable | SettleMode::ThenableWithoutWrapper => {
+      create_thenable_settler(env, deferred, cache.and_then(|cache| cache.then), true)
         .map(|settler| (promise, PromiseSettler::Thenable(settler)))
     }
   }
@@ -1172,15 +1176,17 @@ fn create_wrapped(
 
 /// Settles `deferred` right away with a thenable whose `then` hands the promise's resolving
 /// functions to the returned settler. Only used without a promise wrapper (see the module docs).
+/// `owned` as for [`create_wrapped`].
 fn create_thenable_settler(
   env: sys::napi_env,
   deferred: sys::napi_deferred,
   cached_then: Option<sys::napi_ref>,
+  owned: bool,
 ) -> Result<ThenableSettler> {
   let handle = with_slots(|slots| {
     slots.insert(Slot {
       env,
-      owned: true,
+      owned,
       state: SlotState::Waiting,
       extra: ptr::null_mut(),
     })
@@ -1235,10 +1241,11 @@ pub(crate) struct DetachedPromise {
   handle: Handle,
 }
 
-/// The promise of a `JsDeferred` made in `env`, in thenable mode: `Ok(None)` when the caller
-/// must use `napi_create_promise` as before, that is on wasm, in deferred mode, without a
-/// registration record (no sweep would free the slot), or when the wrapper cannot be used for
-/// this one promise (see [`create_wrapped`] and the module docs).
+/// The promise of a `JsDeferred` made in `env`, in thenable mode (by the wrapper, or as
+/// [`SettleMode::ThenableWithoutWrapper`] says). `Ok(None)` when the caller must use
+/// `napi_create_promise` as before, that is on wasm, in deferred mode, without a registration
+/// record (no sweep would free the slot), or when the wrapper cannot be used for this one promise
+/// (see [`create_wrapped`] and the module docs).
 ///
 /// The first call in an env may pick its settle mode (see the module docs): until now only an
 /// `AsyncTask` did that.
@@ -1250,18 +1257,31 @@ pub(crate) fn create_detached(
     return Ok(None);
   }
   let (mode, cache) = settle_mode_of(env);
-  if mode != SettleMode::Thenable {
-    return Ok(None);
-  }
-  if let Some((cache, wrapper)) =
-    cache.and_then(|cache| promise_wrapper(env, cache.wrapper).map(|wrapper| (cache, wrapper)))
-  {
-    if let Some((promise, mut settler)) = create_wrapped(env, wrapper, cache.then, false)? {
-      // The slot is not owned: dropping the settler must not free it.
-      if let Some(handle) = settler.handle.take() {
-        DETACHED_CREATED.fetch_add(1, Ordering::Relaxed);
-        return Ok(Some((promise, DetachedPromise { handle })));
-      }
+  let made = match (mode, cache) {
+    (SettleMode::Deferred, _) => return Ok(None),
+    (SettleMode::Thenable, Some(cache)) => match promise_wrapper(env, cache.wrapper) {
+      Some(wrapper) => create_wrapped(env, wrapper, cache.then, false)?,
+      None => None,
+    },
+    (SettleMode::ThenableWithoutWrapper, Some(cache)) => {
+      let mut promise = ptr::null_mut();
+      let mut deferred = ptr::null_mut();
+      check_status!(
+        unsafe { sys::napi_create_promise(env, &mut deferred, &mut promise) },
+        "Create promise in JsDeferred failed"
+      )?;
+      Some((
+        promise,
+        create_thenable_settler(env, deferred, cache.then, false)?,
+      ))
+    }
+    _ => None,
+  };
+  if let Some((promise, mut settler)) = made {
+    // The slot is not owned: dropping the settler must not free it.
+    if let Some(handle) = settler.handle.take() {
+      DETACHED_CREATED.fetch_add(1, Ordering::Relaxed);
+      return Ok(Some((promise, DetachedPromise { handle })));
     }
   }
   DETACHED_FALLBACKS.fetch_add(1, Ordering::Relaxed);

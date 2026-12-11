@@ -611,7 +611,8 @@ unsafe impl Sync for DeferredHandle {}
 ///   #3689. A promise still pending when such an env is torn down (process exit) leaks its 16 B
 ///   deferred.
 /// * Everywhere else (workers, Electron and NW.js renderers, Bun on Windows, Deno), by a small
-///   per-env JavaScript function, so no `napi_deferred` exists. A promise still pending, or a
+///   per-env JavaScript function (in Bun, by `napi_create_promise` resolved at once with a
+///   thenable), so no `napi_deferred` is left to settle. A promise still pending, or a
 ///   settle still queued, when the env is torn down leaves nothing behind: env teardown frees its
 ///   state. This costs about 0.5 to 1.3 µs (about 10%) more JavaScript-thread CPU per
 ///   `async fn` call in a worker (release builds, Node 20 to 26), and is observable:
@@ -621,8 +622,8 @@ unsafe impl Sync for DeferredHandle {}
 ///   * a settle that comes back before that job ran (only inside a nested event loop) is kept,
 ///     and settles the promise at the next microtask checkpoint;
 ///   * the env's first such promise may pick the env's settle mode (it reads
-///     `process.versions`, once) and compiles the function (`napi_run_script`: one anonymous
-///     script in the inspector);
+///     `process.versions`, once) and, outside Bun, compiles the function (`napi_run_script`: one
+///     anonymous script in the inspector);
 ///   * near the stack limit, calling that function can throw where `napi_create_promise` did
 ///     not. The exception is cleared and that one promise is made with `napi_create_promise`,
 ///     which keeps the old 16 B leak if its env is torn down before it settles. So does every

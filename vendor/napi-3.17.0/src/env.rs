@@ -1380,7 +1380,7 @@ impl Env {
   /// # Details
   ///
   /// In a worker, an Electron renderer and the other envs that can be torn down before the
-  /// process ends, the promise is made without a `napi_deferred`, so a promise that never
+  /// process ends, the promise has no `napi_deferred` left to settle, so a promise that never
   /// settles before its env is torn down leaks nothing. See [`JsDeferred`] for what is
   /// observable there. `#[napi] async fn` and `Env::spawn_future` promises are made the same
   /// way.

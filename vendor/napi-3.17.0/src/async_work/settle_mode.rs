@@ -21,13 +21,21 @@ pub(crate) enum SettleMode {
   /// The deferred is settled at once with a thenable (see `promise.rs`). Costs more main-thread
   /// CPU per task, but a task still in flight when the env is torn down leaks nothing.
   Thenable,
+  /// `Thenable`, but the promise wrapper is never used: each promise is made by
+  /// `napi_create_promise` and resolved with the thenable at once (see `promise.rs`). Every Bun
+  /// env that [`detect`] does not make `Deferred`. JavaScriptCore without WebKit 314147@main (Bun
+  /// 1.3.6 to 1.3.13 among releases) fulfills the wrapper's promise with the thenable itself once
+  /// its DFG JIT compiles the wrapper with `settle` inlined: it proves the thenable has no `then`
+  /// from its prototype chain alone (WebKit bug 310578).
+  #[cfg_attr(any(feature = "noop", target_family = "wasm"), allow(dead_code))]
+  ThenableWithoutWrapper,
 }
 
 impl SettleMode {
   pub(crate) fn as_str(self) -> &'static str {
     match self {
       SettleMode::Deferred => "deferred",
-      SettleMode::Thenable => "thenable",
+      SettleMode::Thenable | SettleMode::ThenableWithoutWrapper => "thenable",
     }
   }
 }
@@ -45,8 +53,8 @@ impl SettleMode {
 /// 2. Bun (`versions.bun` set, any value) is placed by its OS thread, never by libuv. Bun runs
 ///    its main VM on the process main thread and its Workers on other threads. On macOS, Linux,
 ///    Android and the BSDs that can tell, the main thread gives `Deferred`; any other thread,
-///    and every other target (Windows too), gives `Thenable`. `uv_default_loop()` is never
-///    called for Bun: Bun before 1.4.4 exports it as a stub that aborts the process, no
+///    and every other target (Windows too), gives `ThenableWithoutWrapper`. `uv_default_loop()`
+///    is never called for Bun: Bun before 1.4.4 exports it as a stub that aborts the process, no
 ///    exported symbol tells 1.4.4 apart from 1.4.3, and the version string is writable.
 /// 3. Any other host on macOS, Linux and the other Unix hosts: `uv_default_loop()` is called
 ///    only when the host is Node-based (it exports `node::Buffer::Data`). Any other host (Deno,
@@ -57,9 +65,12 @@ impl SettleMode {
 ///    `napi_get_uv_event_loop` (found at run time, never linked) and the env's loop is the
 ///    default loop: the main env of Node. Workers give `Thenable`.
 ///
-/// A faked `process.versions` can only move an env to the other mode: `Thenable` costs CPU,
-/// `Deferred` leaks one 16 B deferred per task in flight at teardown, as before #3689. It can
-/// never crash the process or settle a promise wrongly.
+/// A faked `process.versions` can only move an env to another mode: `Thenable` costs CPU,
+/// `Deferred` leaks one 16 B deferred per task in flight at teardown, as before #3689, and
+/// `ThenableWithoutWrapper` keeps the window of a promise made without the wrapper (see
+/// `promise.rs`). It can never crash the process. It settles promises wrongly only on a Bun 1.3.6
+/// to 1.3.13 whose `versions.bun` is deleted, which gets `Thenable` (see
+/// [`SettleMode::ThenableWithoutWrapper`]).
 #[cfg(not(feature = "noop"))]
 pub(crate) fn detect(env: crate::sys::napi_env) -> SettleMode {
   #[cfg(target_family = "wasm")]
@@ -71,16 +82,13 @@ pub(crate) fn detect(env: crate::sys::napi_env) -> SettleMode {
   }
   #[cfg(not(target_family = "wasm"))]
   {
-    let deferred = match host::read_versions(env) {
-      host::Versions::Thenable => false,
-      host::Versions::Bun => host::on_main_os_thread() == Some(true),
+    match host::read_versions(env) {
+      host::Versions::Thenable => SettleMode::Thenable,
+      host::Versions::Bun if host::on_main_os_thread() == Some(true) => SettleMode::Deferred,
+      host::Versions::Bun => SettleMode::ThenableWithoutWrapper,
       // The loop check runs only here.
-      host::Versions::NotBun => host::runs_on_default_loop(env),
-    };
-    if deferred {
-      SettleMode::Deferred
-    } else {
-      SettleMode::Thenable
+      host::Versions::NotBun if host::runs_on_default_loop(env) => SettleMode::Deferred,
+      host::Versions::NotBun => SettleMode::Thenable,
     }
   }
 }
