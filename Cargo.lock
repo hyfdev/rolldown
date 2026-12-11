@@ -1283,8 +1283,6 @@ dependencies = [
 [[package]]
 name = "napi"
 version = "3.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6590f9ebfdb0a83d95f51418a2553ddc15351f56777059f63ef4f77f7453aa07"
 dependencies = [
  "anyhow",
  "bitflags",
