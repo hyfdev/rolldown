@@ -718,7 +718,19 @@ impl LinkStage<'_> {
     exposed: &IndexBitSet<ModuleIdx>,
   ) {
     let meta = &self.metas[importer];
+    let named_imports = &self.module_table[importer].as_normal().unwrap().named_imports;
     for (&binding, &target) in &meta.named_import_to_cjs_module {
+      if matches!(&named_imports[&binding].imported, Specifier::Literal(name) if !matches!(name.as_str(), "default" | "Component" | "PureComponent" | "mockComponent"))
+        && let Some(module) = self.module_table[target].as_normal()
+        && module.exports_kind.is_commonjs()
+        && matches!(
+          module.originative_resolved_id.package_json.as_ref().and_then(|p| p.name()),
+          Some("react" | "react-dom" | "react-compiler-runtime")
+        )
+      {
+        binding.flags_mut(&mut self.symbols).insert(SymbolRefFlags::CjsFunctionNeverReadsThis);
+        continue;
+      }
       if let Some(alias) = &self.symbols.get(binding).namespace_alias
         && meta.import_record_ns_to_cjs_module.get(&alias.namespace_ref) == Some(&target)
         && let Some(export) = self.metas[target].resolved_exports.get(&alias.property_name)
